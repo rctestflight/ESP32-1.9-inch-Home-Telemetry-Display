@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ctype.h>
+#include <errno.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -11,25 +12,106 @@ struct SumpReading {
   uint8_t device;
   float level;
   float current;
+  float temperature;
+  float humidity;
+  bool hasEnvironment;
+  uint64_t hopNumber;
 };
 
 enum class ParseResult { Ignored, Invalid, Valid };
 
-inline ParseResult parseSumpMessage(const uint8_t *data, size_t length, SumpReading &reading) {
-  if (length < 4 || memcmp(data, "Sump", 4) != 0) return ParseResult::Ignored;
-  if (length > 250) return ParseResult::Invalid;
+constexpr size_t SUMP_DEVICE_COUNT = 4;
+constexpr size_t MAC_LENGTH = 6;
+
+struct LevelRange {
+  bool valid = false;
+  float minimum = 0;
+  float maximum = 0;
+
+  bool include(float level) {
+    if (!valid) {
+      valid = true;
+      minimum = maximum = level;
+      return true;
+    }
+    bool changed = false;
+    if (level < minimum) { minimum = level; changed = true; }
+    if (level > maximum) { maximum = level; changed = true; }
+    return changed;
+  }
+
+  // Position within the range, from 0 to 100; a flat range is centered.
+  float percent(float level) const {
+    if (!valid || maximum <= minimum) return 50;
+    const float value = (level - minimum) * 100.0f / (maximum - minimum);
+    return value < 0 ? 0 : (value > 100 ? 100 : value);
+  }
+};
+
+struct SumpPacket {
+  SumpReading reading;
+  uint64_t messageNumber;
+};
+
+inline bool isConfiguredMac(const uint8_t *mac) {
+  for (size_t i = 0; i < MAC_LENGTH; ++i) {
+    if (mac[i] != 0) return true;
+  }
+  return false;
+}
+
+inline bool parseMac(const char *&cursor, uint8_t *mac) {
+  for (size_t i = 0; i < MAC_LENGTH; ++i) {
+    if (!isxdigit(static_cast<unsigned char>(cursor[0])) ||
+        !isxdigit(static_cast<unsigned char>(cursor[1]))) return false;
+    mac[i] = 0;
+    for (size_t j = 0; j < 2; ++j) {
+      const unsigned char c = static_cast<unsigned char>(*cursor++);
+      mac[i] = static_cast<uint8_t>(mac[i] * 16 +
+          (isdigit(c) ? c - '0' : tolower(c) - 'a' + 10));
+    }
+    if (i + 1 < MAC_LENGTH && *cursor++ != ':') return false;
+  }
+  return true;
+}
+
+inline ParseResult parseSumpMessage(const uint8_t *data, size_t length,
+                                    const uint8_t macs[SUMP_DEVICE_COUNT][MAC_LENGTH],
+                                    SumpPacket &packet) {
+  if (length > 250 || data == nullptr) return ParseResult::Invalid;
   if (length > 0 && data[length - 1] == 0) --length;
-  if (memchr(data, 0, length) != nullptr) return ParseResult::Invalid;
 
   char text[251];
   memcpy(text, data, length);
   text[length] = '\0';
-  char *cursor = text + 4;
-  if (!isspace(static_cast<unsigned char>(*cursor))) return ParseResult::Invalid;
+  const char *cursor = text;
+  while (isspace(static_cast<unsigned char>(*cursor))) ++cursor;
+  uint8_t mac[MAC_LENGTH] = {};
+  if (!parseMac(cursor, mac)) return ParseResult::Ignored;
+  size_t device = 0;
+  while (device < SUMP_DEVICE_COUNT &&
+         (!isConfiguredMac(macs[device]) || memcmp(mac, macs[device], MAC_LENGTH) != 0)) {
+    ++device;
+  }
+  if (device == SUMP_DEVICE_COUNT) return ParseResult::Ignored;
+  if (memchr(data, 0, length) != nullptr) return ParseResult::Invalid;
 
   char *end;
-  const long id = strtol(cursor, &end, 10);
-  if (end == cursor || id < 1 || id > 4) return ParseResult::Invalid;
+  while (isspace(static_cast<unsigned char>(*cursor))) ++cursor;
+  if (*cursor++ != ',') return ParseResult::Invalid;
+  while (isspace(static_cast<unsigned char>(*cursor))) ++cursor;
+  if (!isdigit(static_cast<unsigned char>(*cursor))) return ParseResult::Invalid;
+  errno = 0;
+  const unsigned long long hop = strtoull(cursor, &end, 10);
+  if (end == cursor || errno == ERANGE) return ParseResult::Invalid;
+  cursor = end;
+  while (isspace(static_cast<unsigned char>(*cursor))) ++cursor;
+  if (*cursor++ != ',') return ParseResult::Invalid;
+  while (isspace(static_cast<unsigned char>(*cursor))) ++cursor;
+  if (!isdigit(static_cast<unsigned char>(*cursor))) return ParseResult::Invalid;
+  errno = 0;
+  const unsigned long long number = strtoull(cursor, &end, 10);
+  if (end == cursor || errno == ERANGE) return ParseResult::Invalid;
   cursor = end;
   while (isspace(static_cast<unsigned char>(*cursor))) ++cursor;
   if (*cursor++ != ',') return ParseResult::Invalid;
@@ -42,15 +124,51 @@ inline ParseResult parseSumpMessage(const uint8_t *data, size_t length, SumpRead
   if (end == cursor || !isfinite(current)) return ParseResult::Invalid;
   cursor = end;
   while (isspace(static_cast<unsigned char>(*cursor))) ++cursor;
+  if (*cursor++ != ',') return ParseResult::Invalid;
+  const float temperature = strtof(cursor, &end);
+  if (end == cursor || !isfinite(temperature)) return ParseResult::Invalid;
+  cursor = end;
+  while (isspace(static_cast<unsigned char>(*cursor))) ++cursor;
+  if (*cursor++ != ',') return ParseResult::Invalid;
+  const float humidity = strtof(cursor, &end);
+  if (end == cursor || !isfinite(humidity)) return ParseResult::Invalid;
+  cursor = end;
+  while (isspace(static_cast<unsigned char>(*cursor))) ++cursor;
   if (*cursor != '\0') return ParseResult::Invalid;
 
-  reading = {static_cast<uint8_t>(id - 1), level, current};
+  packet.reading = {static_cast<uint8_t>(device), level, current, temperature, humidity,
+                    true, static_cast<uint64_t>(hop)};
+  packet.messageNumber = static_cast<uint64_t>(number);
   return ParseResult::Valid;
 }
 
+class RecentMessages {
+ public:
+  static constexpr size_t CAPACITY = 64;
+
+  bool isDuplicate(uint8_t device, uint64_t number) {
+    Cache &cache = caches_[device];
+    for (size_t i = 0; i < cache.count; ++i) {
+      if (cache.numbers[i] == number) return true;
+    }
+    cache.numbers[cache.next] = number;
+    cache.next = (cache.next + 1) % CAPACITY;
+    if (cache.count < CAPACITY) ++cache.count;
+    return false;
+  }
+
+ private:
+  struct Cache {
+    uint64_t numbers[CAPACITY] = {};
+    size_t count = 0;
+    size_t next = 0;
+  };
+  Cache caches_[SUMP_DEVICE_COUNT];
+};
+
 class SumpMonitor {
  public:
-  static constexpr size_t DEVICE_COUNT = 4;
+  static constexpr size_t DEVICE_COUNT = SUMP_DEVICE_COUNT;
   static constexpr size_t HISTORY_SIZE = 300;
   static constexpr uint64_t STALE_MS = 30000;
   explicit SumpMonitor(uint32_t durationSeconds)
@@ -61,6 +179,10 @@ class SumpMonitor {
     uint64_t receivedAt = 0;
     float level = 0;
     float current = 0;
+    float temperature = 0;
+    float humidity = 0;
+    bool hasEnvironment = false;
+    uint64_t hopNumber = 0;
   };
   struct Sample {
     float level[DEVICE_COUNT] = {};
@@ -73,14 +195,28 @@ class SumpMonitor {
     sampleIndex_ = 0;
   }
 
-  void update(const SumpReading &reading, uint64_t receivedAt) {
+  // Returns true if the reading expanded the device's level range.
+  bool update(const SumpReading &reading, uint64_t receivedAt) {
     Device &state = devices_[reading.device];
-    if (state.seen && receivedAt < state.receivedAt) return;
+    const bool rangeChanged = ranges_[reading.device].include(reading.level);
+    if (state.seen && receivedAt < state.receivedAt) return rangeChanged;
     state.seen = true;
     state.receivedAt = receivedAt;
     state.level = reading.level;
     state.current = reading.current;
+    state.temperature = reading.temperature;
+    state.humidity = reading.humidity;
+    state.hasEnvironment = reading.hasEnvironment;
+    state.hopNumber = reading.hopNumber;
     if (reading.current > 0.2f) pendingMotorOn_ |= 1U << reading.device;
+    return rangeChanged;
+  }
+
+  const LevelRange &range(size_t index) const { return ranges_[index]; }
+  void setRange(size_t index, float minimum, float maximum) {
+    ranges_[index].valid = true;
+    ranges_[index].minimum = minimum;
+    ranges_[index].maximum = maximum;
   }
 
   bool advance(uint64_t now) {
@@ -128,6 +264,7 @@ class SumpMonitor {
 
  private:
   Device devices_[DEVICE_COUNT];
+  LevelRange ranges_[DEVICE_COUNT];
   Sample samples_[HISTORY_SIZE];
   const uint64_t durationMs_;
   uint64_t startedAt_ = 0;
